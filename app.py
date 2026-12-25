@@ -13,44 +13,47 @@ from google.genai import types
 
 st.set_page_config(page_title="TikTok Studio", page_icon="🎬", layout="centered")
 st.title("🎬 TikTok Generator (mit Gemini)")
-st.caption("Idee eintippen → Gemini schreibt Skript → 2 Stimmen & Untertitel (ohne Pexels-Key)")
+st.caption("Idee eintippen → Gemini schreibt Skript → 2 flüssige Stimmen & Untertitel")
 
 gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+if not gemini_key and "GEMINI_API_KEY" in st.secrets:
+    gemini_key = str(st.secrets["GEMINI_API_KEY"]).strip()
 
 with st.expander("🔑 Gemini API-Key (optional überschreiben)", expanded=not gemini_key):
     gemini_key = st.text_input("GEMINI_API_KEY", value=gemini_key, type="password")
 
 idea = st.text_area(
     "Deine Idee für das TikTok",
-    placeholder="z. B. 3 Gründe, warum Leute beim Sparen an der falschen Stelle kürzen",
+    placeholder="z. B. Streit zwischen Frau und Mann über Haushalt und Geld",
     height=100,
 )
 
 col1, col2 = st.columns(2)
 with col1:
     voice_female = st.selectbox(
-        "Stimme 1 (Frau / Erzähler)",
-        ["de-DE-KatjaNeural", "de-DE-AmalaNeural", "de-DE-ConradNeural"],
+        "Stimme 1 (Frau)",
+        ["de-DE-KatjaNeural", "de-DE-AmalaNeural"],
         index=0,
     )
 with col2:
     voice_male = st.selectbox(
-        "Stimme 2 (Mann / Partner)",
-        ["de-DE-ConradNeural", "de-DE-KatjaNeural", "de-DE-AmalaNeural"],
+        "Stimme 2 (Mann)",
+        ["de-DE-ConradNeural", "de-DE-KillianNeural"],
         index=0,
     )
 
-target_seconds = st.slider("Ziel-Länge (Sekunden)", 15, 60, 35, step=5)
+target_seconds = st.slider("Ziel-Länge (Sekunden)", 15, 60, 30, step=5)
 
 
 def generate_script(api_key: str, topic: str, seconds: int) -> dict:
     client = genai.Client(api_key=api_key)
     prompt = (
-        f"Erstelle ein TikTok-Skript auf Deutsch zu: '{topic}'. "
-        f"Ziel-Länge ca. {seconds} Sekunden (ca. {int(seconds * 2.1)} Wörter). "
-        "Starker Hook in den ersten 2 Sekunden, kurze natürliche Sätze, kein Intro-Gelaber. "
-        "Schreibe KEINE eckigen Klammern oder Regieanweisungen wie [wütend]. "
-        "Wenn es ein Dialog ist, nutze Zeilen wie 'Frau: ...' und 'Mann: ...'. "
+        f"Schreibe einen kurzen, natürlichen TikTok-Dialog auf Deutsch zu: '{topic}'. "
+        f"Ziel-Länge ca. {seconds} Sekunden (ca. {int(seconds * 2.0)} Wörter). "
+        "Nutze exakt abwechselnde Zeilen im Format:\n"
+        "Frau: ...\n"
+        "Mann: ...\n"
+        "Keine eckigen Klammern, keine Regieanweisungen, keine Emojis in narration. "
         "Gib AUSSCHLIESSLICH gültiges JSON zurück mit den Keys: "
         "'hook', 'narration', 'caption', 'hashtags' (Liste ohne #)."
     )
@@ -69,45 +72,70 @@ def generate_script(api_key: str, topic: str, seconds: int) -> dict:
         return json.loads(match.group(0))
 
 
-def parse_dialogue_lines(text: str, female_voice: str, male_voice: str) -> list[tuple[str, str]]:
-    lines = []
+def parse_dialogue_lines(text: str, female_voice: str, male_voice: str) -> list[tuple[str, str, str]]:
+    lines: list[tuple[str, str, str]] = []
+    current_role = "Frau"
     current_voice = female_voice
 
-    for raw_line in text.splitlines():
-        line = re.sub(r"\[[^\]]*\]", " ", raw_line)
-        line = re.sub(r"\([^\)]*\)", " ", line)
+    male_labels = {"mann", "sprecher", "er", "ehemann", "freund", "partner", "vater"}
+    female_labels = {"frau", "sprecherin", "sie", "erzählerin", "ehefrau", "freundin", "partnerin", "mutter"}
+
+    # Falls Gemini alles in eine Zeile schreibt, vor Rollennamen umbrechen
+    normalized = re.sub(
+        r"\s+(?=(?:Frau|Mann|Ehefrau|Ehemann|Sprecherin|Sprecher)\s*:)",
+        "\n",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    for raw_line in normalized.splitlines():
+        line = re.sub(r"\[[^\]]*\]|\([^\)]*\)|\*[^\*]*\*", " ", raw_line)
         line = re.sub(r"\s+", " ", line).strip()
         if not line:
             continue
 
-        match = re.match(
-            r"^(frau|sprecherin|sie|erzählerin|mann|sprecher|er| Ehemann)\s*:\s*(.+)$",
-            line,
-            flags=re.IGNORECASE,
-        )
+        match = re.match(r"^([A-Za-zÄÖÜäöüß]{2,15})\s*:\s*(.+)$", line)
         if match:
-            role = match.group(1).strip().lower()
+            label = match.group(1).strip().lower()
             speech = match.group(2).strip()
-            if role in {"mann", "sprecher", "er", "ehemann"}:
-                current_voice = male_voice
-            else:
-                current_voice = female_voice
+            if label in male_labels:
+                current_role, current_voice = "Mann", male_voice
+            elif label in female_labels:
+                current_role, current_voice = "Frau", female_voice
             line = speech
 
+        # Fallback: Wenn noch kein Wechsel stattfand, abwechselnd zuweisen
         if line:
-            lines.append((current_voice, line))
+            lines.append((current_role, current_voice, line))
 
-    if not lines:
-        cleaned = re.sub(r"\[[^\]]*\]|\([^\)]*\)", " ", text)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
-        lines.append((female_voice, cleaned or text.strip()))
+    roles_used = {r for r, _, _ in lines}
+    if len(lines) >= 2 and len(roles_used) == 1:
+        alternated = []
+        for idx, (_, _, speech) in enumerate(lines):
+            if idx % 2 == 1:
+                alternated.append(("Mann", male_voice, speech))
+            else:
+                alternated.append(("Frau", female_voice, speech))
+        return alternated
 
-    return lines
+    return lines or [("Frau", female_voice, text.strip())]
 
 
-async def synth_tts(text: str, voice_name: str, out_mp3: Path) -> None:
-    communicate = edge_tts.Communicate(text=text, voice=voice_name, rate="+4%")
-    await communicate.save(str(out_mp3))
+async def synth_tts_wav(text: str, voice_name: str, out_wav: Path, workdir: Path) -> None:
+    tmp_mp3 = workdir / f"tmp_{out_wav.stem}.mp3"
+    communicate = edge_tts.Communicate(text=text, voice=voice_name)
+    await communicate.save(str(tmp_mp3))
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-i", str(tmp_mp3),
+            "-af", "aresample=24000,apad=pad_dur=0.18",
+            "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le",
+            str(out_wav),
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
 
 
 def get_audio_duration(audio_path: Path) -> float:
@@ -115,11 +143,45 @@ def get_audio_duration(audio_path: Path) -> float:
         "ffprobe", "-v", "error", "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1", str(audio_path),
     ]
-    out = subprocess.check_output(cmd, text=True).strip()
-    return float(out)
+    return float(subprocess.check_output(cmd, text=True).strip())
 
 
-def build_srt_from_segments(segments: list[tuple[str, float, float]], srt_path: Path) -> None:
+async def build_multi_voice_audio(
+    dialogue: list[tuple[str, str, str]], workdir: Path
+) -> tuple[Path, list[tuple[str, str, float, float]]]:
+    wav_files: list[Path] = []
+    segments: list[tuple[str, str, float, float]] = []
+    cursor = 0.0
+
+    for i, (role, voice_name, text) in enumerate(dialogue):
+        part_wav = workdir / f"part_{i}.wav"
+        await synth_tts_wav(text, voice_name, part_wav, workdir)
+        dur = get_audio_duration(part_wav)
+        wav_files.append(part_wav)
+        segments.append((role, text, cursor, cursor + dur))
+        cursor += dur
+
+    list_file = workdir / "parts.txt"
+    list_file.write_text(
+        "\n".join(f"file '{p.as_posix()}'" for p in wav_files),
+        encoding="utf-8",
+    )
+
+    merged_wav = workdir / "voice_merged.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "concat", "-safe", "0",
+            "-i", str(list_file),
+            "-c:a", "pcm_s16le",
+            str(merged_wav),
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    return merged_wav, segments
+
+
+def build_srt_from_segments(segments: list[tuple[str, str, float, float]], srt_path: Path) -> None:
     def fmt_ts(sec: float) -> str:
         ms = int(max(0, sec) * 1000)
         h, rem = divmod(ms, 3_600_000)
@@ -129,7 +191,7 @@ def build_srt_from_segments(segments: list[tuple[str, float, float]], srt_path: 
 
     entries = []
     idx = 1
-    for text, seg_start, seg_end in segments:
+    for role, text, seg_start, seg_end in segments:
         words = text.split()
         if not words:
             continue
@@ -138,14 +200,14 @@ def build_srt_from_segments(segments: list[tuple[str, float, float]], srt_path: 
         for c_i, chunk in enumerate(chunks):
             start = seg_start + c_i * step
             end = min(seg_end, seg_start + (c_i + 1) * step)
-            entries.append(f"{idx}\n{fmt_ts(start)} --> {fmt_ts(end)}\n{chunk}\n")
+            entries.append(f"{idx}\n{fmt_ts(start)} --> {fmt_ts(end)}\n{role}: {chunk}\n")
             idx += 1
 
     srt_path.write_text("\n".join(entries) or "1\n00:00:00,000 --> 00:00:03,000\n \n", encoding="utf-8")
 
 
-def render_tiktok_without_pexels(audio_mp3: Path, srt_path: Path, out_mp4: Path, workdir: Path) -> None:
-    duration = get_audio_duration(audio_mp3)
+def render_tiktok(audio_wav: Path, srt_path: Path, out_mp4: Path, workdir: Path) -> None:
+    duration = get_audio_duration(audio_wav)
     bg_video = workdir / "bg.mp4"
 
     lavfi_expr = (
@@ -173,7 +235,7 @@ def render_tiktok_without_pexels(audio_mp3: Path, srt_path: Path, out_mp4: Path,
         [
             "ffmpeg", "-y",
             "-i", str(bg_video),
-            "-i", str(audio_mp3),
+            "-i", str(audio_wav),
             "-vf", f"subtitles='{escaped_srt}':force_style='{style}'",
             "-t", f"{duration:.2f}",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
@@ -183,39 +245,6 @@ def render_tiktok_without_pexels(audio_mp3: Path, srt_path: Path, out_mp4: Path,
         ],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
     )
-
-
-async def build_multi_voice_audio(dialogue: list[tuple[str, str]], workdir: Path) -> tuple[Path, list[tuple[str, float, float]]]:
-    part_files: list[tuple[str, Path, float]] = []
-    cursor = 0.0
-    segments: list[tuple[str, float, float]] = []
-
-    for i, (voice_name, text) in enumerate(dialogue):
-        part_mp3 = workdir / f"part_{i}.mp3"
-        await synth_tts(text, voice_name, part_mp3)
-        dur = get_audio_duration(part_mp3)
-        part_files.append((text, part_mp3, dur))
-        segments.append((text, cursor, cursor + dur))
-        cursor += dur
-
-    list_file = workdir / "parts.txt"
-    list_file.write_text(
-        "\n".join(f"file '{p.as_posix()}'" for _, p, _ in part_files),
-        encoding="utf-8",
-    )
-
-    merged_mp3 = workdir / "voice_merged.mp3"
-    subprocess.run(
-        [
-            "ffmpeg", "-y",
-            "-f", "concat", "-safe", "0",
-            "-i", str(list_file),
-            "-c:a", "libmp3lame", "-q:a", "2",
-            str(merged_mp3),
-        ],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-    )
-    return merged_mp3, segments
 
 
 if st.button("🚀 TikTok erstellen", type="primary", use_container_width=True):
@@ -228,7 +257,7 @@ if st.button("🚀 TikTok erstellen", type="primary", use_container_width=True):
 
     try:
         with st.status("Arbeite an deinem Video...", expanded=True) as status:
-            st.write("1/3 Gemini schreibt Skript...")
+            st.write("1/3 Gemini schreibt Dialog...")
             plan = generate_script(gemini_key, idea.strip(), target_seconds)
             narration = (plan.get("narration") or idea).strip()
             dialogue = parse_dialogue_lines(narration, voice_female, voice_male)
@@ -238,12 +267,12 @@ if st.button("🚀 TikTok erstellen", type="primary", use_container_width=True):
                 srt_path = workdir / "subs.srt"
                 out_mp4 = workdir / "tiktok.mp4"
 
-                st.write("2/3 Generiere Dialog-Stimmen (edge-tts)...")
+                st.write("2/3 Generiere WAV-Dialog (edge-tts + ffmpeg)...")
                 merged_audio, segments = asyncio.run(build_multi_voice_audio(dialogue, workdir))
 
-                st.write("3/3 Rendere 9:16-Video & Untertitel (ffmpeg)...")
+                st.write("3/3 Rendere 9:16-Video & Untertitel...")
                 build_srt_from_segments(segments, srt_path)
-                render_tiktok_without_pexels(merged_audio, srt_path, out_mp4, workdir)
+                render_tiktok(merged_audio, srt_path, out_mp4, workdir)
 
                 video_bytes = out_mp4.read_bytes()
             status.update(label="Fertig!", state="complete", expanded=False)
@@ -257,10 +286,8 @@ if st.button("🚀 TikTok erstellen", type="primary", use_container_width=True):
             use_container_width=True,
         )
 
-        with st.expander("📝 Skript, Caption & Hashtags"):
-            if plan.get("hook"):
-                st.markdown(f"**Hook:** {plan['hook']}")
-            st.write("\n".join(f"{'Mann' if v == voice_male else 'Frau'}: {t}" for v, t in dialogue))
+        with st.expander("📝 Erkannter Dialog, Caption & Hashtags"):
+            st.write("\n".join(f"{role}: {t}" for role, _, t in dialogue))
             if plan.get("caption"):
                 st.markdown(f"**Caption:** {plan['caption']}")
             tags = plan.get("hashtags") or []
