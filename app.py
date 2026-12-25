@@ -7,14 +7,13 @@ import tempfile
 from pathlib import Path
 
 import edge_tts
-import requests
 import streamlit as st
 from google import genai
 from google.genai import types
 
 st.set_page_config(page_title="TikTok Studio", page_icon="🎬", layout="centered")
 st.title("🎬 TikTok Generator (mit Gemini)")
-st.caption("Idee eintippen → Gemini schreibt Skript → Stimme, Clips & Untertitel (ohne Pexels-Key)")
+st.caption("Idee eintippen → Gemini schreibt Skript → 2 Stimmen & Untertitel (ohne Pexels-Key)")
 
 gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
 
@@ -29,21 +28,29 @@ idea = st.text_area(
 
 col1, col2 = st.columns(2)
 with col1:
-    voice = st.selectbox(
-        "Deutsche Stimme",
-        ["de-DE-KatjaNeural", "de-DE-ConradNeural", "de-DE-AmalaNeural"],
+    voice_female = st.selectbox(
+        "Stimme 1 (Frau / Erzähler)",
+        ["de-DE-KatjaNeural", "de-DE-AmalaNeural", "de-DE-ConradNeural"],
         index=0,
     )
 with col2:
-    target_seconds = st.slider("Ziel-Länge (Sekunden)", 15, 60, 35, step=5)
+    voice_male = st.selectbox(
+        "Stimme 2 (Mann / Partner)",
+        ["de-DE-ConradNeural", "de-DE-KatjaNeural", "de-DE-AmalaNeural"],
+        index=0,
+    )
+
+target_seconds = st.slider("Ziel-Länge (Sekunden)", 15, 60, 35, step=5)
 
 
 def generate_script(api_key: str, topic: str, seconds: int) -> dict:
     client = genai.Client(api_key=api_key)
     prompt = (
         f"Erstelle ein TikTok-Skript auf Deutsch zu: '{topic}'. "
-        f"Ziel-Länge ca. {seconds} Sekunden (ca. {int(seconds * 2.2)} Wörter). "
-        "Starker Hook in den ersten 2 Sekunden, kurze Sätze, kein Intro-Gelaber. "
+        f"Ziel-Länge ca. {seconds} Sekunden (ca. {int(seconds * 2.1)} Wörter). "
+        "Starker Hook in den ersten 2 Sekunden, kurze natürliche Sätze, kein Intro-Gelaber. "
+        "Schreibe KEINE eckigen Klammern oder Regieanweisungen wie [wütend]. "
+        "Wenn es ein Dialog ist, nutze Zeilen wie 'Frau: ...' und 'Mann: ...'. "
         "Gib AUSSCHLIESSLICH gültiges JSON zurück mit den Keys: "
         "'hook', 'narration', 'caption', 'hashtags' (Liste ohne #)."
     )
@@ -62,8 +69,44 @@ def generate_script(api_key: str, topic: str, seconds: int) -> dict:
         return json.loads(match.group(0))
 
 
+def parse_dialogue_lines(text: str, female_voice: str, male_voice: str) -> list[tuple[str, str]]:
+    lines = []
+    current_voice = female_voice
+
+    for raw_line in text.splitlines():
+        line = re.sub(r"\[[^\]]*\]", " ", raw_line)
+        line = re.sub(r"\([^\)]*\)", " ", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line:
+            continue
+
+        match = re.match(
+            r"^(frau|sprecherin|sie|erzählerin|mann|sprecher|er| Ehemann)\s*:\s*(.+)$",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if match:
+            role = match.group(1).strip().lower()
+            speech = match.group(2).strip()
+            if role in {"mann", "sprecher", "er", "ehemann"}:
+                current_voice = male_voice
+            else:
+                current_voice = female_voice
+            line = speech
+
+        if line:
+            lines.append((current_voice, line))
+
+    if not lines:
+        cleaned = re.sub(r"\[[^\]]*\]|\([^\)]*\)", " ", text)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        lines.append((female_voice, cleaned or text.strip()))
+
+    return lines
+
+
 async def synth_tts(text: str, voice_name: str, out_mp3: Path) -> None:
-    communicate = edge_tts.Communicate(text=text, voice=voice_name)
+    communicate = edge_tts.Communicate(text=text, voice=voice_name, rate="+4%")
     await communicate.save(str(out_mp3))
 
 
@@ -76,15 +119,7 @@ def get_audio_duration(audio_path: Path) -> float:
     return float(out)
 
 
-def build_srt_from_text(text: str, total_duration: float, srt_path: Path) -> None:
-    words = text.split()
-    if not words:
-        srt_path.write_text("1\n00:00:00,000 --> 00:00:03,000\n \n", encoding="utf-8")
-        return
-
-    chunks = [" ".join(words[i:i + 5]) for i in range(0, len(words), 5)]
-    step = total_duration / len(chunks)
-
+def build_srt_from_segments(segments: list[tuple[str, float, float]], srt_path: Path) -> None:
     def fmt_ts(sec: float) -> str:
         ms = int(max(0, sec) * 1000)
         h, rem = divmod(ms, 3_600_000)
@@ -92,19 +127,27 @@ def build_srt_from_text(text: str, total_duration: float, srt_path: Path) -> Non
         s, ms = divmod(rem, 1000)
         return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
-    lines = []
-    for i, chunk in enumerate(chunks, start=1):
-        start = i * step - step
-        end = min(total_duration, i * step)
-        lines.append(f"{i}\n{fmt_ts(start)} --> {fmt_ts(end)}\n{chunk}\n")
-    srt_path.write_text("\n".join(lines), encoding="utf-8")
+    entries = []
+    idx = 1
+    for text, seg_start, seg_end in segments:
+        words = text.split()
+        if not words:
+            continue
+        chunks = [" ".join(words[i:i + 5]) for i in range(0, len(words), 5)]
+        step = (seg_end - seg_start) / len(chunks)
+        for c_i, chunk in enumerate(chunks):
+            start = seg_start + c_i * step
+            end = min(seg_end, seg_start + (c_i + 1) * step)
+            entries.append(f"{idx}\n{fmt_ts(start)} --> {fmt_ts(end)}\n{chunk}\n")
+            idx += 1
+
+    srt_path.write_text("\n".join(entries) or "1\n00:00:00,000 --> 00:00:03,000\n \n", encoding="utf-8")
 
 
 def render_tiktok_without_pexels(audio_mp3: Path, srt_path: Path, out_mp4: Path, workdir: Path) -> None:
     duration = get_audio_duration(audio_mp3)
     bg_video = workdir / "bg.mp4"
 
-    # Sanfter, animierter dunkler Verlaufshintergrund in 9:16 (kein API-Key nötig)
     lavfi_expr = (
         "hue=h='t*12':s=0.4,"
         "geq=r='18+12*sin(2*PI*Y/1920+T)':g='20+10*cos(2*PI*X/1080+T*0.7)':b='34+18*sin(2*PI*(X+Y)/2400+T*0.5)',"
@@ -122,7 +165,10 @@ def render_tiktok_without_pexels(audio_mp3: Path, srt_path: Path, out_mp4: Path,
     )
 
     escaped_srt = str(srt_path).replace("\\", "/").replace(":", "\\:")
-    style = "FontName=DejaVu Sans,FontSize=24,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=3,Outline=2,Alignment=2,MarginV=240"
+    style = (
+        "FontName=DejaVu Sans,FontSize=24,PrimaryColour=&H00FFFFFF,"
+        "OutlineColour=&H00000000,BorderStyle=3,Outline=2,Alignment=2,MarginV=240"
+    )
     subprocess.run(
         [
             "ffmpeg", "-y",
@@ -139,6 +185,39 @@ def render_tiktok_without_pexels(audio_mp3: Path, srt_path: Path, out_mp4: Path,
     )
 
 
+async def build_multi_voice_audio(dialogue: list[tuple[str, str]], workdir: Path) -> tuple[Path, list[tuple[str, float, float]]]:
+    part_files: list[tuple[str, Path, float]] = []
+    cursor = 0.0
+    segments: list[tuple[str, float, float]] = []
+
+    for i, (voice_name, text) in enumerate(dialogue):
+        part_mp3 = workdir / f"part_{i}.mp3"
+        await synth_tts(text, voice_name, part_mp3)
+        dur = get_audio_duration(part_mp3)
+        part_files.append((text, part_mp3, dur))
+        segments.append((text, cursor, cursor + dur))
+        cursor += dur
+
+    list_file = workdir / "parts.txt"
+    list_file.write_text(
+        "\n".join(f"file '{p.as_posix()}'" for _, p, _ in part_files),
+        encoding="utf-8",
+    )
+
+    merged_mp3 = workdir / "voice_merged.mp3"
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "concat", "-safe", "0",
+            "-i", str(list_file),
+            "-c:a", "libmp3lame", "-q:a", "2",
+            str(merged_mp3),
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    return merged_mp3, segments
+
+
 if st.button("🚀 TikTok erstellen", type="primary", use_container_width=True):
     if not gemini_key:
         st.error("Bitte GEMINI_API_KEY setzen.")
@@ -152,20 +231,19 @@ if st.button("🚀 TikTok erstellen", type="primary", use_container_width=True):
             st.write("1/3 Gemini schreibt Skript...")
             plan = generate_script(gemini_key, idea.strip(), target_seconds)
             narration = (plan.get("narration") or idea).strip()
+            dialogue = parse_dialogue_lines(narration, voice_female, voice_male)
 
             with tempfile.TemporaryDirectory() as tmp:
                 workdir = Path(tmp)
-                audio_mp3 = workdir / "voice.mp3"
                 srt_path = workdir / "subs.srt"
                 out_mp4 = workdir / "tiktok.mp4"
 
-                st.write("2/3 Generiere deutsche Stimme (edge-tts)...")
-                asyncio.run(synth_tts(narration, voice, audio_mp3))
+                st.write("2/3 Generiere Dialog-Stimmen (edge-tts)...")
+                merged_audio, segments = asyncio.run(build_multi_voice_audio(dialogue, workdir))
 
                 st.write("3/3 Rendere 9:16-Video & Untertitel (ffmpeg)...")
-                duration = get_audio_duration(audio_mp3)
-                build_srt_from_text(narration, duration, srt_path)
-                render_tiktok_without_pexels(audio_mp3, srt_path, out_mp4, workdir)
+                build_srt_from_segments(segments, srt_path)
+                render_tiktok_without_pexels(merged_audio, srt_path, out_mp4, workdir)
 
                 video_bytes = out_mp4.read_bytes()
             status.update(label="Fertig!", state="complete", expanded=False)
@@ -182,7 +260,7 @@ if st.button("🚀 TikTok erstellen", type="primary", use_container_width=True):
         with st.expander("📝 Skript, Caption & Hashtags"):
             if plan.get("hook"):
                 st.markdown(f"**Hook:** {plan['hook']}")
-            st.write(narration)
+            st.write("\n".join(f"{'Mann' if v == voice_male else 'Frau'}: {t}" for v, t in dialogue))
             if plan.get("caption"):
                 st.markdown(f"**Caption:** {plan['caption']}")
             tags = plan.get("hashtags") or []
