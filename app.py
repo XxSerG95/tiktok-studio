@@ -48,7 +48,7 @@ def generate_script(api_key: str, topic: str, seconds: int) -> dict:
         "'hook', 'narration', 'caption', 'hashtags' (Liste ohne #)."
     )
     resp = client.models.generate_content(
-        model="gemini-3.5-flash-lite,
+        model="gemini-3.5-flash-lite",
         contents=prompt,
         config=types.GenerateContentConfig(response_mime_type="application/json"),
     )
